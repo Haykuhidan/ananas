@@ -1,5 +1,5 @@
 """
-Chart Builder — Streamlit in Snowflake app (first draft)
+Chart Builder — Streamlit in Snowflake app
 
 Users load data from:
   * an uploaded CSV file
@@ -9,15 +9,20 @@ Users load data from:
   * a built-in sample dataset (for demos)
 
 …then pick a chart type, map columns, filter, style and export.
+
+For Snowflake sources nothing is downloaded up front: filters, grouping and
+aggregation run in the warehouse and only the chart-ready result comes back
+(see backends.py).
 """
 
-import io
 import json
 
-import numpy as np
 import pandas as pd
-import plotly.express as px
 import streamlit as st
+
+from backends import AGGS, GRAINS, MAX_FILTER_VALUES, Filter, PandasBackend, SnowflakeBackend
+from charts import CHARTS, PALETTES, THEMES, build_chart
+from loaders import SEPARATORS, clean_types, json_to_df, load_csv, parse_json, record_paths, sample_data
 
 st.set_page_config(page_title="Chart Builder", page_icon="📊", layout="wide")
 
@@ -58,93 +63,33 @@ def sf_list(kind: str, database: str = "", schema: str = "") -> list:
     return names
 
 
-@st.cache_data(ttl=600, show_spinner="Loading from Snowflake…")
-def sf_table(database: str, schema: str, table: str, limit: int) -> pd.DataFrame:
-    fqn = f"{quote_ident(database)}.{quote_ident(schema)}.{quote_ident(table)}"
-    return session.table(fqn).limit(limit).to_pandas()
-
-
-@st.cache_data(ttl=600, show_spinner="Running query…")
-def sf_query(sql: str, limit: int) -> pd.DataFrame:
-    return session.sql(sql).limit(limit).to_pandas()
+@st.cache_data(ttl=600, show_spinner="Querying Snowflake…")
+def run_sql(sql: str) -> pd.DataFrame:
+    """Every query the app sends goes through here, cached by its SQL text."""
+    return session.sql(sql).to_pandas()
 
 
 # ---------------------------------------------------------------------------
-# File loaders
+# Cached file parsing (re-runs on every widget change otherwise)
 # ---------------------------------------------------------------------------
-def load_csv(file, sep: str, encoding: str) -> pd.DataFrame:
-    sep_map = {"Auto-detect": None, "Comma (,)": ",", "Semicolon (;)": ";", "Tab": "\t", "Pipe (|)": "|"}
-    return pd.read_csv(file, sep=sep_map[sep], engine="python", encoding=encoding)
+@st.cache_data(show_spinner="Reading file…")
+def read_csv(raw: bytes, sep: str, enc: str) -> pd.DataFrame:
+    return clean_types(load_csv(raw, sep, enc))
 
 
-def parse_json(raw: bytes):
-    text = raw.decode("utf-8-sig")
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        # Newline-delimited JSON (one object per line)
-        return [json.loads(line) for line in text.splitlines() if line.strip()]
+@st.cache_data(show_spinner="Reading file…")
+def read_json(raw: bytes):
+    return parse_json(raw)
 
 
-def record_paths(data) -> list:
-    """Keys of a top-level object that hold lists of records, e.g. {"data": [...]}."""
-    if isinstance(data, dict):
-        return [k for k, v in data.items() if isinstance(v, list)]
-    return []
+@st.cache_data(show_spinner=False)
+def json_frame(raw: bytes, path):
+    return clean_types(json_to_df(read_json(raw), path))
 
 
-def json_to_df(data, path: str | None) -> pd.DataFrame:
-    if isinstance(data, dict):
-        data = data[path] if path else [data]
-    return pd.json_normalize(data)
-
-
-def sample_data() -> pd.DataFrame:
-    rng = np.random.default_rng(7)
-    months = pd.date_range("2025-01-01", periods=12, freq="MS")
-    regions = ["North", "South", "East", "West"]
-    products = ["Basic", "Pro", "Enterprise"]
-    rows = []
-    for m in months:
-        for r in regions:
-            for p in products:
-                units = int(rng.integers(20, 200))
-                price = {"Basic": 20, "Pro": 55, "Enterprise": 140}[p]
-                rows.append(
-                    {"MONTH": m, "REGION": r, "PRODUCT": p, "UNITS": units,
-                     "REVENUE": round(units * price * rng.uniform(0.85, 1.15), 2),
-                     "SATISFACTION": round(rng.uniform(2.5, 5.0), 1)}
-                )
-    return pd.DataFrame(rows)
-
-
-def clean_types(df: pd.DataFrame) -> pd.DataFrame:
-    """Make text columns that really hold numbers or dates usable as such."""
-    df = df.copy()
-    for col in df.columns:
-        s = df[col]
-        if not (pd.api.types.is_object_dtype(s) or pd.api.types.is_string_dtype(s)):
-            continue
-        non_null = s.dropna()
-        if non_null.empty:
-            continue
-        # Snowflake DATE comes back as python date objects, NUMBER can come back as Decimal
-        num = pd.to_numeric(non_null, errors="coerce")
-        if num.notna().mean() >= 0.95:
-            df[col] = pd.to_numeric(s, errors="coerce")
-            continue
-        if non_null.map(type).isin([str]).all() and non_null.astype(str).str.len().median() >= 6:
-            dt = pd.to_datetime(non_null, errors="coerce", format="mixed")
-            if dt.notna().mean() >= 0.95:
-                df[col] = pd.to_datetime(s, errors="coerce", format="mixed")
-                continue
-        if non_null.map(lambda v: hasattr(v, "year") and hasattr(v, "month")).all():
-            df[col] = pd.to_datetime(s, errors="coerce")
-            continue
-        # lists / dicts (e.g. un-normalised JSON or VARIANT) -> string so they can be grouped
-        if non_null.map(lambda v: isinstance(v, (list, dict))).any():
-            df[col] = s.map(lambda v: json.dumps(v) if isinstance(v, (list, dict)) else v)
-    return df
+@st.cache_data(show_spinner=False)
+def demo_frame():
+    return clean_types(sample_data())
 
 
 # ---------------------------------------------------------------------------
@@ -158,73 +103,66 @@ if session is None:
     sources = [s for s in sources if not s.startswith(("Snowflake", "SQL"))]
 source = st.sidebar.radio("Load data from", sources, label_visibility="collapsed")
 
-df: pd.DataFrame | None = None
+be = None
 source_label = ""
 
 try:
     if source == "Upload CSV":
         f = st.sidebar.file_uploader("CSV file", type=["csv", "txt", "tsv"])
         c1, c2 = st.sidebar.columns(2)
-        sep = c1.selectbox("Delimiter", ["Auto-detect", "Comma (,)", "Semicolon (;)", "Tab", "Pipe (|)"])
+        sep = c1.selectbox("Delimiter", list(SEPARATORS))
         enc = c2.selectbox("Encoding", ["utf-8", "utf-8-sig", "latin-1", "cp1252"])
         if f:
-            df, source_label = load_csv(f, sep, enc), f.name
+            be, source_label = PandasBackend(read_csv(f.getvalue(), sep, enc)), f.name
 
     elif source == "Upload JSON":
         f = st.sidebar.file_uploader("JSON file", type=["json", "ndjson", "jsonl"])
         if f:
-            data = parse_json(f.getvalue())
-            paths = record_paths(data)
-            path = None
-            if paths:
-                path = st.sidebar.selectbox("Records are under key", paths)
-            df, source_label = json_to_df(data, path), f.name
+            paths = record_paths(read_json(f.getvalue()))
+            path = st.sidebar.selectbox("Records are under key", paths) if paths else None
+            be, source_label = PandasBackend(json_frame(f.getvalue(), path)), f.name
 
     elif source == "Snowflake table":
         db = st.sidebar.selectbox("Database", sf_list("databases"), index=None, placeholder="Choose…")
         sch = st.sidebar.selectbox("Schema", sf_list("schemas", db) if db else [], index=None, placeholder="Choose…")
         tbl = st.sidebar.selectbox("Table / view", sf_list("tables", db, sch) if sch else [], index=None, placeholder="Choose…")
-        limit = st.sidebar.number_input("Max rows", 100, 1_000_000, 50_000, step=10_000)
         if db and sch and tbl:
-            df, source_label = sf_table(db, sch, tbl, int(limit)), f"{db}.{sch}.{tbl}"
+            fqn = f"{quote_ident(db)}.{quote_ident(sch)}.{quote_ident(tbl)}"
+            be, source_label = SnowflakeBackend(session.table(fqn), run_sql), f"{db}.{sch}.{tbl}"
 
     elif source == "SQL query":
         sql = st.sidebar.text_area("SQL (SELECT only)", height=160,
-                                   placeholder="SELECT region, SUM(amount) AS total\nFROM db.schema.sales\nGROUP BY 1")
-        limit = st.sidebar.number_input("Max rows", 100, 1_000_000, 50_000, step=10_000)
+                                   placeholder="SELECT o.*, c.segment\nFROM db.schema.orders o\nJOIN db.schema.customers c USING (customer_id)")
         if st.sidebar.button("Run query", type="primary", use_container_width=True):
             st.session_state["sql_to_run"] = sql
-        to_run = st.session_state.get("sql_to_run", "").strip()
+        to_run = st.session_state.get("sql_to_run", "").strip().rstrip(";")
         if to_run:
             first = to_run.lstrip("( \n\t").split(None, 1)[0].upper()
             if first not in ("SELECT", "WITH"):
                 st.sidebar.error("Only SELECT / WITH queries are allowed here.")
             else:
-                df, source_label = sf_query(to_run.rstrip(";"), int(limit)), "SQL query"
+                be, source_label = SnowflakeBackend(session.sql(to_run), run_sql), "SQL query"
 
     else:
-        df, source_label = sample_data(), "Sample sales data"
+        be, source_label = PandasBackend(demo_frame()), "Sample sales data"
 
 except Exception as e:  # show loader errors nicely instead of a stack trace
     st.error(f"Couldn't load the data: {e}")
     st.stop()
 
-if df is None or df.empty:
+if be is None:
     st.title("Chart Builder")
     st.info("👈 Choose a data source in the sidebar to get started. "
             "Try **Sample data** to see how it works.")
     st.stop()
 
-df = clean_types(df)
-df.columns = [str(c) for c in df.columns]
-
 # ---------------------------------------------------------------------------
 # Column helpers
 # ---------------------------------------------------------------------------
-num_cols = df.select_dtypes(include="number").columns.tolist()
-date_cols = df.select_dtypes(include=["datetime", "datetimetz"]).columns.tolist()
-cat_cols = [c for c in df.columns if c not in num_cols and c not in date_cols]
-all_cols = df.columns.tolist()
+all_cols = list(be.kinds)
+num_cols = [c for c, k in be.kinds.items() if k == "number"]
+date_cols = [c for c, k in be.kinds.items() if k == "date"]
+cat_cols = [c for c, k in be.kinds.items() if k == "text"]
 NONE = "— none —"
 
 
@@ -244,41 +182,60 @@ def first(*lists):
     return None
 
 
+def grain_picker(col):
+    """Date grouping, shown only when the chosen column is a date."""
+    if col in date_cols:
+        return st.selectbox("Group dates by", GRAINS, index=GRAINS.index("month"),
+                            format_func=lambda g: "— exact value —" if g == "none" else g)
+    return "none"
+
+
 # ---------------------------------------------------------------------------
-# Sidebar: filters
+# Sidebar: filters (evaluated by the backend — in SQL for Snowflake sources)
 # ---------------------------------------------------------------------------
 st.sidebar.subheader("2. Filters")
-filter_cols = st.sidebar.multiselect("Filter by columns", all_cols)
-fdf = df
-for col in filter_cols:
-    s = df[col]
-    if col in num_cols:
-        lo, hi = float(s.min()), float(s.max())
-        if lo < hi:
-            r = st.sidebar.slider(col, lo, hi, (lo, hi))
-            fdf = fdf[fdf[col].between(*r)]
-    elif col in date_cols:
-        lo, hi = s.min().date(), s.max().date()
-        r = st.sidebar.date_input(col, (lo, hi), min_value=lo, max_value=hi)
-        if isinstance(r, tuple) and len(r) == 2:
-            fdf = fdf[fdf[col].dt.date.between(r[0], r[1])]
-    else:
-        values = sorted(s.dropna().astype(str).unique().tolist())
-        chosen = st.sidebar.multiselect(col, values, default=values[:50] if len(values) > 50 else values)
-        fdf = fdf[fdf[col].astype(str).isin(chosen)]
+filters: list[Filter] = []
+try:
+    for col in st.sidebar.multiselect("Filter by columns", all_cols):
+        kind = be.kinds[col]
+        if kind == "number":
+            lo, hi = be.column_range(col)
+            if lo is not None and lo < hi:
+                lo, hi = float(lo), float(hi)
+                r = st.sidebar.slider(col, lo, hi, (lo, hi))
+                if r != (lo, hi):
+                    filters.append(Filter(col, "number", r))
+        elif kind == "date":
+            lo, hi = be.column_range(col)
+            if lo is not None:
+                lo, hi = pd.Timestamp(lo).date(), pd.Timestamp(hi).date()
+                r = st.sidebar.date_input(col, (lo, hi), min_value=lo, max_value=hi)
+                if isinstance(r, tuple) and len(r) == 2 and r != (lo, hi):
+                    filters.append(Filter(col, "date", (pd.Timestamp(r[0]), pd.Timestamp(r[1]) + pd.Timedelta(days=1))))
+        else:
+            values = be.top_values(col)
+            chosen = st.sidebar.multiselect(
+                col, values, placeholder="All values",
+                help=f"Lists up to the {MAX_FILTER_VALUES:,} most common values." if len(values) >= MAX_FILTER_VALUES else None)
+            if chosen:
+                filters.append(Filter(col, "text", tuple(chosen)))
+except Exception as e:
+    st.sidebar.error(f"Filter error: {e}")
 
 # ---------------------------------------------------------------------------
 # Main area
 # ---------------------------------------------------------------------------
 st.title("Chart Builder")
-st.caption(f"Source: **{source_label}** · {len(df):,} rows loaded · "
-           f"{len(fdf):,} after filters · {len(all_cols)} columns")
+try:
+    total = be.row_count()
+    shown = be.row_count(filters) if filters else total
+except Exception as e:
+    st.error(f"Couldn't read the data: {e}")
+    st.stop()
 
-CHARTS = {
-    "Bar": "📊", "Horizontal bar": "📶", "Line": "📈", "Area": "🏔️", "Scatter": "✴️",
-    "Pie": "🥧", "Donut": "🍩", "Histogram": "▥", "Box": "📦", "Heatmap": "🟥", "Treemap": "🧱",
-}
-AGGS = ["sum", "mean", "median", "min", "max", "count"]
+where = "⚡ computed in Snowflake" if be.is_remote else "in memory"
+st.caption(f"Source: **{source_label}** · {total:,} rows · {shown:,} after filters · "
+           f"{len(all_cols)} columns · {where}")
 
 settings, canvas = st.columns([1, 3], gap="large")
 
@@ -292,11 +249,9 @@ with settings:
         if chart in ("Bar", "Horizontal bar", "Line", "Area"):
             default_x = first(date_cols, cat_cols, all_cols) if chart in ("Line", "Area") else first(cat_cols, date_cols, all_cols)
             cfg["x"] = pick("Category / X axis" if chart != "Horizontal bar" else "Category (Y axis)", all_cols, default_x)
+            cfg["grain"] = grain_picker(cfg["x"])
             cfg["agg"] = st.selectbox("Aggregation", AGGS, help="'count' counts rows; no value column needed.")
-            if cfg["agg"] != "count":
-                cfg["y"] = st.multiselect("Values", num_cols, default=num_cols[:1])
-            else:
-                cfg["y"] = []
+            cfg["y"] = st.multiselect("Values", num_cols, default=num_cols[:1]) if cfg["agg"] != "count" else []
             if len(cfg["y"]) <= 1:
                 cfg["color"] = pick("Split by (color)", [c for c in cat_cols if c != cfg["x"]], optional=True)
             if chart in ("Bar", "Horizontal bar"):
@@ -311,26 +266,34 @@ with settings:
             cfg["color"] = pick("Color by", all_cols, optional=True)
             cfg["size"] = pick("Size by", num_cols, optional=True)
             cfg["hover"] = st.multiselect("Extra hover info", all_cols)
+            cfg["max_points"] = st.select_slider("Max points", [1_000, 2_000, 5_000, 10_000, 20_000, 50_000], 5_000,
+                                                 help="Bigger data is randomly sampled down to this many points.")
 
         elif chart in ("Pie", "Donut"):
-            cfg["x"] = pick("Slices (category)", cat_cols or all_cols, first(cat_cols))
+            cfg["x"] = pick("Slices (category)", cat_cols + date_cols or all_cols, first(cat_cols))
+            cfg["grain"] = grain_picker(cfg["x"])
             cfg["agg"] = st.selectbox("Aggregation", AGGS)
             cfg["y"] = [pick("Value", num_cols, first(num_cols))] if cfg["agg"] != "count" else []
             cfg["top_n"] = st.number_input("Top N slices, rest = 'Other' (0 = all)", 0, 100, 10)
 
         elif chart == "Histogram":
             cfg["x"] = pick("Column", all_cols, first(num_cols))
-            cfg["color"] = pick("Split by (color)", cat_cols, optional=True)
-            cfg["bins"] = st.slider("Bins", 5, 200, 30)
+            cfg["grain"] = grain_picker(cfg["x"])
+            cfg["color"] = pick("Split by (color)", [c for c in cat_cols if c != cfg["x"]], optional=True)
+            if cfg["x"] in num_cols:
+                cfg["bins"] = st.slider("Bins", 5, 200, 30)
 
         elif chart == "Box":
             cfg["y"] = pick("Value", num_cols, first(num_cols))
             cfg["x"] = pick("Group by", cat_cols, optional=True)
-            cfg["color"] = pick("Color by", cat_cols, optional=True)
-            cfg["points"] = st.checkbox("Show all points", False)
+            cfg["color"] = pick("Color by", [c for c in cat_cols if c != cfg["x"]], optional=True)
+            cfg["points"] = st.checkbox("Show individual points (sampled)", False)
+            if cfg["points"]:
+                cfg["max_points"] = st.select_slider("Max points", [1_000, 2_000, 5_000, 10_000, 20_000], 5_000)
 
         elif chart == "Heatmap":
             cfg["x"] = pick("Columns (X)", all_cols, first(cat_cols, date_cols))
+            cfg["grain"] = grain_picker(cfg["x"])
             cfg["y_cat"] = pick("Rows (Y)", [c for c in all_cols if c != cfg["x"]], cat_cols[1] if len(cat_cols) > 1 else None)
             cfg["agg"] = st.selectbox("Aggregation", AGGS)
             cfg["value"] = pick("Value", num_cols, first(num_cols)) if cfg["agg"] != "count" else None
@@ -342,9 +305,8 @@ with settings:
 
     with tab_style:
         cfg["title"] = st.text_input("Title", "")
-        palettes = ["Plotly", "D3", "G10", "T10", "Set2", "Pastel", "Bold", "Safe", "Vivid", "Prism"]
-        cfg["palette"] = st.selectbox("Color palette", palettes)
-        cfg["template"] = st.selectbox("Theme", ["plotly_white", "plotly", "simple_white", "plotly_dark", "ggplot2", "seaborn"])
+        cfg["palette"] = st.selectbox("Color palette", PALETTES)
+        cfg["template"] = st.selectbox("Theme", THEMES)
         cfg["height"] = st.slider("Height (px)", 300, 1200, 520, step=20)
         cfg["labels"] = st.checkbox("Show data labels", False)
         cfg["legend"] = st.checkbox("Show legend", True)
@@ -353,151 +315,42 @@ with settings:
         cfg["y_title"] = st.text_input("Y axis title (blank = auto)", "")
 
 
-# ---------------------------------------------------------------------------
-# Figure building
-# ---------------------------------------------------------------------------
-def aggregate(data: pd.DataFrame, keys: list, values: list, agg: str):
-    """Group by keys and aggregate values. Returns (frame, value_columns)."""
-    keys = [k for k in keys if k]
-    if agg == "count":
-        return data.groupby(keys, dropna=False).size().reset_index(name="count"), ["count"]
-    return data.groupby(keys, dropna=False)[values].agg(agg).reset_index(), values
-
-
-def build_figure(data: pd.DataFrame, c: dict):
-    t = c["type"]
-    palette = getattr(px.colors.qualitative, c["palette"])
-    common = dict(template=c["template"], height=c["height"], color_discrete_sequence=palette)
-
-    if t in ("Bar", "Horizontal bar", "Line", "Area"):
-        x, color = c["x"], c.get("color")
-        if c["agg"] != "count" and not c["y"]:
-            raise ValueError("Pick at least one value column.")
-        agg_df, ys = aggregate(data, [x, color], c["y"], c["agg"])
-
-        # top N categories by total of the first value
-        if c.get("top_n"):
-            top = agg_df.groupby(x)[ys[0]].sum().nlargest(int(c["top_n"])).index
-            agg_df = agg_df[agg_df[x].isin(top)]
-
-        if len(ys) > 1:  # several measures -> long format, colored by measure
-            agg_df = agg_df.melt(id_vars=[x], value_vars=ys, var_name="measure", value_name="value")
-            y, color = "value", "measure"
-        else:
-            y = ys[0]
-
-        if c["sort"] == "By category":
-            agg_df = agg_df.sort_values(x)
-        else:
-            order = agg_df.groupby(x)[y].sum().sort_values(ascending=c["sort"] == "Value ↑").index
-            agg_df = agg_df.set_index(x).loc[order].reset_index()
-
-        if t == "Bar":
-            fig = px.bar(agg_df, x=x, y=y, color=color, barmode=c["barmode"], text_auto=c["labels"], **common)
-        elif t == "Horizontal bar":
-            fig = px.bar(agg_df, x=y, y=x, color=color, barmode=c["barmode"], orientation="h",
-                         text_auto=c["labels"], **common)
-            fig.update_yaxes(autorange="reversed")
-        elif t == "Line":
-            fig = px.line(agg_df, x=x, y=y, color=color, markers=True, **common)
-        else:
-            fig = px.area(agg_df, x=x, y=y, color=color, **common)
-        if c["labels"] and t in ("Line", "Area"):
-            fig.update_traces(text=agg_df[y], texttemplate="%{y:.3s}", textposition="top center",
-                              mode="lines+markers+text")
-
-    elif t == "Scatter":
-        cols = {k for k in [c["x"], c["y"], c.get("color"), c.get("size"), *c["hover"]] if k}
-        plot_df = data[list(cols)].dropna(subset=[k for k in [c["x"], c["y"], c.get("size")] if k])
-        fig = px.scatter(plot_df, x=c["x"], y=c["y"], color=c.get("color"), size=c.get("size"),
-                         hover_data=c["hover"] or None, **common)
-
-    elif t in ("Pie", "Donut"):
-        agg_df, ys = aggregate(data, [c["x"]], c["y"], c["agg"])
-        agg_df = agg_df.sort_values(ys[0], ascending=False)
-        n = int(c.get("top_n") or 0)
-        if n and len(agg_df) > n:
-            other = pd.DataFrame({c["x"]: ["Other"], ys[0]: [agg_df[ys[0]].iloc[n:].sum()]})
-            agg_df = pd.concat([agg_df.head(n), other], ignore_index=True)
-        fig = px.pie(agg_df, names=c["x"], values=ys[0], hole=0.45 if t == "Donut" else 0, **common)
-        fig.update_traces(textinfo="percent+label" if c["labels"] else "percent")
-
-    elif t == "Histogram":
-        fig = px.histogram(data, x=c["x"], color=c.get("color"), nbins=c["bins"],
-                           text_auto=c["labels"], barmode="overlay" if c.get("color") else "relative", **common)
-
-    elif t == "Box":
-        fig = px.box(data, x=c.get("x"), y=c["y"], color=c.get("color"),
-                     points="all" if c["points"] else "outliers", **common)
-
-    elif t == "Heatmap":
-        if not c.get("y_cat"):
-            raise ValueError("Heatmap needs a second column for the rows.")
-        agg_df, ys = aggregate(data, [c["y_cat"], c["x"]], [c["value"]] if c.get("value") else [], c["agg"])
-        grid = agg_df.pivot(index=c["y_cat"], columns=c["x"], values=ys[0])
-        fig = px.imshow(grid, aspect="auto", text_auto=".3s" if c["labels"] else False,
-                        color_continuous_scale="Blues", template=c["template"], height=c["height"])
-
-    elif t == "Treemap":
-        if not c["path"]:
-            raise ValueError("Pick at least one hierarchy column.")
-        agg_df, ys = aggregate(data, c["path"], [c["value"]] if c.get("value") else [], c["agg"])
-        agg_df[c["path"]] = agg_df[c["path"]].fillna("(blank)").astype(str)
-        fig = px.treemap(agg_df, path=c["path"], values=ys[0], **common)
-
-    else:
-        raise ValueError(f"Unknown chart type {t}")
-
-    fig.update_layout(
-        title=c["title"] or None,
-        showlegend=c["legend"],
-        margin=dict(l=10, r=10, t=60 if c["title"] else 20, b=10),
-        legend_title_text="",
-    )
-    if c["log_y"] and t not in ("Pie", "Donut", "Heatmap", "Treemap"):
-        if t == "Horizontal bar":
-            fig.update_xaxes(type="log")
-        else:
-            fig.update_yaxes(type="log")
-    if c["x_title"]:
-        fig.update_xaxes(title_text=c["x_title"])
-    if c["y_title"]:
-        fig.update_yaxes(title_text=c["y_title"])
-    return fig
-
-
 with canvas:
     tab_chart, tab_data_view = st.tabs(["Chart", "Data"])
 
     with tab_chart:
-        if fdf.empty:
+        if shown == 0:
             st.warning("No rows left after filters.")
         else:
             try:
-                fig = build_figure(fdf, cfg)
-                st.plotly_chart(fig, use_container_width=True, theme=None)
+                result = build_chart(be, cfg, filters)
+                st.plotly_chart(result.fig, use_container_width=True, theme=None)
+                for note in result.notes:
+                    st.caption(f"ℹ️ {note}")
 
                 d1, d2, d3 = st.columns(3)
-                d1.download_button("⬇️ Chart (HTML)", fig.to_html(include_plotlyjs="cdn"),
+                d1.download_button("⬇️ Chart (HTML)", result.fig.to_html(include_plotlyjs="cdn"),
                                    file_name="chart.html", mime="text/html", use_container_width=True)
-                d2.download_button("⬇️ Filtered data (CSV)", fdf.to_csv(index=False),
-                                   file_name="data.csv", mime="text/csv", use_container_width=True)
-                d3.download_button("⬇️ Chart settings (JSON)", json.dumps(cfg, indent=2, default=str),
+                d2.download_button("⬇️ Chart data (CSV)", result.data.to_csv(index=False),
+                                   file_name="chart_data.csv", mime="text/csv", use_container_width=True)
+                d3.download_button("⬇️ Chart settings (JSON)",
+                                   json.dumps({"chart": cfg, "filters": [f.__dict__ for f in filters]},
+                                              indent=2, default=str),
                                    file_name="chart_config.json", mime="application/json",
                                    use_container_width=True)
             except Exception as e:
                 st.warning(f"Can't draw this chart with the current settings: {e}")
 
     with tab_data_view:
-        st.dataframe(fdf.head(1000), use_container_width=True, hide_index=True)
-        st.caption("Showing the first 1,000 rows.")
+        try:
+            st.dataframe(be.preview(filters, 1000), use_container_width=True, hide_index=True)
+            st.caption("Showing the first 1,000 rows" + (" (after filters)." if filters else "."))
+        except Exception as e:
+            st.warning(f"Couldn't load a preview: {e}")
         with st.expander("Column types"):
-            st.dataframe(
-                pd.DataFrame({
-                    "column": all_cols,
-                    "type": ["number" if c in num_cols else "date" if c in date_cols else "text" for c in all_cols],
-                    "non-null": [int(df[c].notna().sum()) for c in all_cols],
-                    "distinct": [int(df[c].nunique()) for c in all_cols],
-                }),
-                hide_index=True, use_container_width=True,
-            )
+            st.dataframe(pd.DataFrame({"column": all_cols, "type": [be.kinds[c] for c in all_cols]}),
+                         hide_index=True, use_container_width=True)
+        if be.is_remote and be.queries:
+            with st.expander(f"SQL sent to Snowflake ({len(be.queries)} queries)"):
+                for q in be.queries:
+                    st.code(q, language="sql")
